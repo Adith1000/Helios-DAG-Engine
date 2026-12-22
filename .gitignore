@@ -1,0 +1,6 @@
+build/
+output/
+.env
+.vscode/
+.DS_Store
+dag.dot

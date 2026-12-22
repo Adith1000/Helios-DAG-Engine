@@ -29,7 +29,7 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     && test -x build/master_node && test -x build/worker_node
 
 ############################
-# Stage 2: runtime  (UPDATED — polyglot dependency resolution)
+# Stage 2: runtime
 ############################
 FROM ubuntu:22.04 AS runtime
 

@@ -1,99 +1,77 @@
-# Helios-DAG: High-Throughput Distributed Workflow Engine
+# Helios
 
-**Helios-DAG** is a high-performance, fault-tolerant distributed task scheduler written in C++20. It utilizes **ZeroMQ** for asynchronous messaging to orchestrate complex Directed Acyclic Graphs (DAGs) across a cluster of worker nodes. 
+Helios runs a graph of dependent tasks across several worker processes. You describe the tasks in a JSON file. A master works out the order and hands out whatever is ready, highest priority first, and the workers run the scripts.
 
-The system is designed to handle thousands of inter-dependent tasks with sub-millisecond scheduling latency, featuring automated cycle detection and real-time node recovery.
+It is written in C++17 on ZeroMQ. I built it to learn how schedulers deal with ordering, dead workers and shipping code to machines that don't have it. [hxast](https://github.com/Adith1000/hxast) uses its scheduler to index git repositories.
 
-## 🚀 Key Features
+## How it works
 
-* **Asynchronous Distribution:** Uses ZeroMQ `PUSH/PULL` patterns for lock-free task dispatching and load balancing across multiple workers.
-* **Dynamic Fault Tolerance:** A dedicated Watchdog thread monitors 1Hz heartbeats via `PUB/SUB`. If a worker fails, its active tasks are automatically re-queued and reassigned within 5 seconds.
-* **Graph Sanitization (Cycle Detection):** Implements a **3-Color Depth-First Search (DFS)** to identify and surgically remove deadlocked cycles before execution begins.
-* **Priority-Aware Scheduling:** Uses a custom `std::priority_queue` implementation of Kahn’s Algorithm to ensure high-priority tasks are dispatched as soon as their dependencies are met.
-* **Live Observability:** Integrated Prometheus-compatible metrics server (via `cpp-httplib`) providing real-time data on throughput, task completion, and active worker counts.
-
----
-
-## 📊 Performance Benchmarks
-
-Tested on a local cluster simulation:
-
-| Metric | Result |
-| :--- | :--- |
-| **Total Task Volume** | 10,000 Tasks |
-| **Execution Time** | ~21.2 seconds |
-| **Average Throughput** | **470+ tasks / second** |
-| **Scheduling Complexity** | $\mathcal{O}(V \log V + E)$ |
-| **Recovery Latency** | < 5.0 seconds |
-
----
-
-## 🛠️ Technical Stack
-
-* **Language:** C++20 (Standard Template Library)
-* **Networking:** ZeroMQ (libzmq / cppzmq)
-* **Serialization:** nlohmann/json
-* **Web/Metrics:** cpp-httplib
-* **Build System:** CMake
-
----
-
-## 📂 Project Structure
-
-```text
-Helios-DAG/
-├── src/                # Core Implementations
-│   ├── main.cpp        # Master Orchestrator & Fault Recovery
-│   ├── worker.cpp      # Distributed Worker Logic
-│   ├── scheduler.cpp   # Kahn's Algorithm & DFS Sanitizer
-│   ├── tracer.cpp      # State Tracking & DOT Generation
-│   └── parser.cpp      # JSON DAG Parser
-├── include/            # Header Files
-├── scripts/            # Python DAG Generation Utilities
-├── tests/              # Sample JSON DAGs (Standard, Cyclic, Massive)
-└── CMakeLists.txt      # Build Configuration
-
-
-## ⚡ Quick Start
-
-### Prerequisites
-Ensure you have a C++17 compiler, CMake, ZeroMQ, and Graphviz installed.
-```bash
-# macOS (Homebrew)
-brew install cmake zeromq graphviz nlohmann-json
+```
+            tasks (5555)            ┌──────────┐
+┌────────┐ ───────────────────────▶ │ worker 1 │
+│ master │ ◀─────────────────────── │ worker 2 │
+└────────┘  results (5556)          │   ...    │
+            heartbeats (5557)       └──────────┘
+            script requests (5558)
 ```
 
-### Build Instructions
+- **Ordering.** Kahn's algorithm with a priority queue. A task is sent out once everything it depends on has finished.
+- **Cycles.** Before a run, a depth-first search looks for dependency cycles. Tasks in a cycle are removed and printed, and the rest of the graph still runs.
+- **Dead workers.** Workers send heartbeats. After 5 seconds of silence, the master drops the worker and queues its task again.
+- **Scripts.** Workers don't need your code beforehand. They fetch each script from the master, and Python tasks get their own virtual environment with the packages they list. Script names that point outside the scripts folder are refused.
+- **Metrics.** `http://localhost:8080/metrics` shows completed tasks and active workers in Prometheus format.
+
+## Build
+
+You need CMake, a C++17 compiler, ZeroMQ with its C++ header, and nlohmann-json.
+
 ```bash
-mkdir build && cd build
-cmake ..
-make -j4
+brew install cmake pkg-config zeromq cppzmq nlohmann-json   # macOS
+cmake -S . -B build
+cmake --build build -j
 ```
 
-### Running the Engine
-**1. Start the Master Node:**
+## Try it
+
+Make two small scripts and a graph that connects them:
+
 ```bash
-./scheduler_master ../tests/tasks.json
+mkdir -p /tmp/hello
+echo 'print("first")'  > /tmp/hello/a.py
+echo 'print("second")' > /tmp/hello/b.py
+cat > /tmp/hello/tasks.json <<'JSON'
+[
+  {"id": "a", "priority": 1, "runtime": "python3", "script_name": "a.py"},
+  {"id": "b", "priority": 1, "runtime": "python3", "script_name": "b.py", "deps": ["a"]}
+]
+JSON
 ```
 
-**2. Start the Worker Nodes (Open in separate terminals):**
+Start the master, then a worker in another terminal. The master waits 3 seconds for workers to connect.
+
 ```bash
-./worker
-./worker
-./worker
-./worker
+SCRIPTS_DIR=/tmp/hello ./build/master_node /tmp/hello/tasks.json
+MASTER_IP=127.0.0.1 ./build/worker_node
 ```
 
-**3. Monitor Live Metrics:**
+Workers keep running after the graph finishes. Stop them with Ctrl-C.
+
+## The sample workflow
+
+`tasks.json` is a longer example that makes a short narrated video: it writes the scenes, finds reference images, generates audio, stills and clips, then renders them together. It runs in Docker:
+
 ```bash
-curl http://localhost:8080/metrics
+docker compose up --build --scale worker=3
 ```
 
----
+It uses ElevenLabs, Hugging Face and Runway if you put `ELEVENLABS_API_KEY`, `FLUX_API_KEY` (a Hugging Face token) and `RUNWAYML_API_KEY` in a `.env` file. Without keys, those steps fall back to a free voice and stock pictures and clips.
 
-## 📊 Visualizing the DAG
+## Scheduling overhead
 
-The engine automatically generates `dag.dot` state files during execution. To render the visual graph:
-```bash
-dot -Tpng dag.dot -o graph_output.png
-```
+`generate_dag.py` writes a random graph of 10,000 tasks over `tasks.json`. Those tasks have no script, so workers report each one as failed straight away, and the run measures only scheduling and messaging. With four workers on my Mac it takes about 0.9 seconds.
+
+## Limits
+
+- If a task fails, the master logs it and still runs the tasks that depend on it.
+- There is one master, and it keeps its state in memory. If it stops, the run is lost.
+- Nothing is encrypted or authenticated, so keep it on a network you trust.
